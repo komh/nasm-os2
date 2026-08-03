@@ -148,23 +148,33 @@ static bool is_smac_param(enum token_type toktype)
 }
 
 /*
- * This is tuned so struct Token should be 64 bytes on 64-bit
- * systems and 32 bytes on 32-bit systems. It enables them
- * to be nicely cache aligned, and the text to still be kept
- * inline for nearly all tokens.
+ * This is tuned so struct Token should be 64 bytes on 64-bit systems
+ * and 32 bytes on 32-bit systems. It enables them to be nicely cache
+ * aligned, and the text to still be kept inline for nearly all
+ * tokens.
  *
- * We prohibit tokens of length > MAX_TEXT even though
- * length here is an unsigned int; this avoids problems
- * if the length is passed through an interface with type "int",
- * and is absurdly large anyway.
+ * We prohibit tokens of length > MAX_TEXT even though length here is
+ * an unsigned int; this avoids problems if the length is passed
+ * through an interface with type "int", and is absurdly large anyway.
+ *
+ * Use INT_MAX >> 2 to try to at least try to avoid risking wraparound
+ * even in the fairly extreme case when "int" is incorrectly used and
+ * two lengths are added. That is still 512GB with a 32-bit int...
  *
  * Earlier versions of the source code incorrectly stated that
  * examining the text string alone can be unconditionally valid. This
  * is incorrect, as some token types strip parts of the string,
  * e.g. indirect tokens.
+ *
+ * The pointer for out of line token strings are located at the end of
+ * the buffer to maximize the likelihood of incorrectly examining
+ * text.a or text.p.ptr giving a null-terminated empty string or a
+ * NULL pointer, respectively, rather than something more dangerous.
+ * It still not something that should happen.
  */
-#define INLINE_TEXT (7*sizeof(char *)-sizeof(enum token_type)-sizeof(unsigned int)-1)
-#define MAX_TEXT (INT_MAX-2)
+#define INLINE_TEXT (7*sizeof(char *)-sizeof(enum token_type) \
+                     -sizeof(unsigned int)-1)
+#define MAX_TEXT (INT_MAX >> 2)
 
 struct Token {
     Token *next;
@@ -1981,6 +1991,9 @@ static Token *free_Token(Token *t)
     nasm_assert(t->type != TOKEN_FREE);
 
     next = t->next;
+    if (t->len > INLINE_TEXT)
+        nasm_free(t->text.p.ptr);
+
     nasm_zero(*t);
     t->type = TOKEN_FREE;
     t->next = freeTokens;
@@ -2011,6 +2024,8 @@ static inline Token *alloc_Token(void)
 static Token *free_Token(Token *t)
 {
     Token *next = t->next;
+    if (t->len > INLINE_TEXT)
+        nasm_free(t->text.p.ptr);
     nasm_free(t);
     return next;
 }
@@ -2024,7 +2039,7 @@ static inline void free_Blocks(void)
 
 static Token *do_delete_Token(Token **tp)
 {
-    if (tp)
+    if (tp && *tp)
         return *tp = free_Token(*tp);
     else
         return NULL;
@@ -2269,12 +2284,11 @@ static int ppscan(void *private_data, struct tokenval *tokval)
     txt = tok_text(tline);
     tokval->t_start = txt;
     tokval->t_len = tline->len;
-    tokval->t_charptr = (char *)txt; /* Fix this */
+    tokval->t_charptr = (char *)txt; /* Fix needing const removal here */
 
     switch (tline->type) {
     default:
         break;
-        return tokval->t_type = tline->type;
 
     case TOKEN_ID:
         if (txt[0] == '$') {
@@ -2755,19 +2769,20 @@ restart:
     return false;
 }
 
-/* param should be a natural number [0; INT_MAX] */
 static int read_param_count(const char *str)
 {
-    int result;
+    int64_t result;
     bool err;
 
     result = readnum(str, &err);
-    if (result < 0 || result > INT_MAX) {
-        result = 0;
-        nasm_nonfatal("parameter count `%s' is out of bounds [%d; %d]",
-                      str, 0, INT_MAX);
-    } else if (err)
+    if (err || result < 0) {
         nasm_nonfatal("unable to parse parameter count `%s'", str);
+        return 0;
+    } else if (result > nasm_limit[LIMIT_PARAMS]) {
+        nasm_nonfatal("parameter count `%s' is too large (max %"PRId64")",
+                      str, nasm_limit[LIMIT_PARAMS]);
+        return 0;
+    }
     return result;
 }
 
@@ -3283,12 +3298,13 @@ list_smacro_def(enum preproc_token op, const Context *ctx, const SMacro *m)
 
     if (m->nparam) {
         /*
-         * Space for ( and either , or ) around each
-         * parameter, plus up to 5 flags + /ux
+         * Space for "(" at the beginning, then up to 5 flags "=&&!+"
+         * + "/ux" + terminal "," or ")" per parameter, plus the parameter
+         * name, if any.
          */
         int i;
 
-        size += 1 + 8 * m->nparam;
+        size += 1 + (5+3+1) * m->nparam;
         for (i = 0; i < m->nparam; i++)
             size += m->params[i].name.len;
     }
@@ -3460,6 +3476,8 @@ static int parse_smacro_template(Token ***tpp, SMacro *tmpl)
                         cp = NULL;
                         break;
                     }
+                    if (!cp) /* stop on invalid radix specifier */
+                        break;
                 }
             } else {
                 if (name)
@@ -4672,8 +4690,16 @@ static int do_directive(Token *tline, Token **output, bool suppressed)
             /* Emulate legacy behavior */
             do_clear(CLEAR_DEFINE|CLEAR_MMACRO, false);
         } else {
-            while ((t = skip_white(t)) && t->type == TOKEN_ID) {
+            while (tok_is(t, TOKEN_ID)) {
                 const char *txt = tok_text(t);
+
+                /*
+                 * Advance to the next token, skipping whitespace
+                 * and optional comma separators.
+                 */
+                while ((t = skip_white(t->next)) && tok_is(t, ','))
+                    ;
+
                 if (!nasm_stricmp(txt, "all")) {
                     do_clear(CLEAR_ALL, context);
                 } else if (!nasm_stricmp(txt, "define") ||
@@ -4704,6 +4730,7 @@ static int do_directive(Token *tline, Token **output, bool suppressed)
                 } else {
                     nasm_nonfatal("invalid option to %s: %s", dname, txt);
                     t = NULL;
+                    break;
                 }
             }
         }
@@ -4943,6 +4970,13 @@ static int do_directive(Token *tline, Token **output, bool suppressed)
         break;
 
     case PP_RMACRO:
+    {
+        op = PP_MACRO;
+        nasm_warn(WARN_PP_RESERVED,
+                  "reserved directive `%s', treating as '%s'",
+                  dname, pp_directives[op + !casesense]);
+    }
+    /* fall through */
     case PP_MACRO:
     {
         MMacro *def;
@@ -4951,8 +4985,10 @@ static int do_directive(Token *tline, Token **output, bool suppressed)
         def = new_mmacro();
         def->casesense = casesense;
 
+#if 0
         if (op == PP_RMACRO)
             def->max_depth = nasm_limit[LIMIT_MACRO_LEVELS];
+#endif
         if (!parse_mmacro_spec(tline, def, dname)) {
             free_mmacro(def);
             goto done;
@@ -5188,7 +5224,8 @@ static int do_directive(Token *tline, Token **output, bool suppressed)
     case PP_EXITREP:
     {
         MMacro *m = do_exit_macro(dname, false);
-        m->in_progress = 1;     /* No more repeats */
+        if (m)
+            m->in_progress = 1;     /* No more repeats */
         break;
     }
 
@@ -6254,7 +6291,6 @@ static Token **parse_smacro_args(Token **tp, int *nparamp, const SMacro *m)
     int brackets = 0;
     int paren;
     bool bracketed = false;
-    bool bad_bracket = false;
     int i;
     enum sparmflags flags;
     const struct smac_param *mparm;
@@ -6352,8 +6388,6 @@ static Token **parse_smacro_args(Token **tp, int *nparamp, const SMacro *m)
 
         if (!skip) {
             Token *tt;
-
-            bad_bracket |= bracketed && !brackets;
 
             if (white) {
                 *pep = tt = new_White(NULL);
@@ -8166,6 +8200,94 @@ stdmac_find(const SMacro *s, Token **params, int nparam)
     return make_tok_num(NULL, found);
 }
 
+static Token *
+stdmac_env(const SMacro *s, Token **params, int nparam)
+{
+    const char *env;
+    (void)s;
+
+    env = pp_getenv(params[0], false);
+    if (!env) {
+        if (nparam > 1)
+            return new_Token(NULL, tok_smac_param(1), "", 0);
+
+        env = "";               /* No fallback argument */
+    }
+
+    return make_tok_qstr(NULL, env);
+}
+
+static Token *
+stdmac_limit(const SMacro *s, Token **params, int nparam)
+{
+    const char *which_str, *limit;
+    enum get_limit_which which;
+    int64_t val = 0;
+
+    (void)s;
+    (void)nparam;
+
+    which_str = unquote_token(params[1]);
+
+    if (!*which_str || !nasm_stricmp(which_str, "current")) {
+        which = GET_LIMIT_CURRENT;
+    } else if (!strcmp(which_str, "*") ||
+               !nasm_stricmp(which_str, "reset") ||
+               !nasm_stricmp(which_str, "init")) {
+        which = GET_LIMIT_INIT;
+    } else if (!nasm_stricmp(which_str, "default")) {
+        which = GET_LIMIT_DEFAULT;
+    } else if (!nasm_stricmp(which_str, "unlimited") ||
+               !nasm_stricmp(which_str, "maximum") ||
+               !nasm_stricmp(which_str, "max")) {
+        which = GET_LIMIT_MAX;
+    } else {
+        nasm_nonfatal("invalid second argument `%s' to %s()",
+                      which_str, s->name);
+        goto err;
+    }
+
+    limit = unquote_token(params[0]);
+    if (!*limit || !nasm_stricmp(limit, "unlimited"))
+        val = LIMIT_MAX_VAL;
+    else
+        val = nasm_get_limit(limit, which);
+
+err:
+    return make_tok_num(NULL, val);
+}
+
+/*
+ * Given the currently default or command-line default listing options
+ */
+static Token *
+get_list_options(uint64_t optmask)
+{
+    static const char optchars[63] =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    char optbuf[65], *p;
+    unsigned int i;
+
+    p = optbuf;
+    for (i = 0; i < 62; i++) {
+        if (optmask & 4)
+            *p++ = optchars[i];
+        optmask >>= 1;
+    }
+    *p = '\0';
+
+    return make_tok_qstr_len(NULL, optbuf, p-optbuf);
+}
+
+static Token *
+stdmac_list_options(const SMacro *s, Token **params, int nparam)
+{
+    (void)s;
+    (void)params;
+    (void)nparam;
+    return get_list_options(active_list_options);
+}
+
 /*
  * Wrapper around define_smacro() which also checks to see if it is
  * a preprocessor directive, so that pp_op_may_be_function[] needs to
@@ -8204,6 +8326,7 @@ static void pp_add_magic_simple(void)
         { "__?BITS?__",  true, 0, 0, stdmac_bits },
         { "__?PTR?__",   true, 0, 0, stdmac_ptr },
         { "__?DEFAULT?__", true, 0, 0, stdmac_default },
+        { "__?LIST_OPTIONS?__", true, 0, 0, stdmac_list_options },
         { "%abs",        false, 1, SPARM_EVAL, stdmac_abs },
         { "%chr",        false, 1, SPARM_EVAL|SPARM_OPTIONAL|SPARM_VARADIC, stdmac_chr },
         { "%count",      false, 1, SPARM_VARADIC, stdmac_count },
@@ -8375,6 +8498,29 @@ static void pp_add_magic_miscfunc(void)
     tmpl.params[1].def    = make_tok_qstr_len(NULL, "", 0);
     define_magic("%b2hs", false, &tmpl);
 
+    /* %limit() function */
+    nasm_zero(tmpl);
+    tmpl.nparam = 2;
+    tmpl.expand = stdmac_limit;
+    tmpl.recursive = true;
+    nasm_newn(tmpl.params, tmpl.nparam);
+    tmpl.params[0].flags  = SPARM_STR|SPARM_CONDQUOTE;
+    tmpl.params[1].flags  = SPARM_STR|SPARM_CONDQUOTE|SPARM_OPTIONAL;
+    define_magic("%limit", false, &tmpl);
+
+    /* %env() function */
+    for (i = 1; i <= 2; i++) {
+        nasm_zero(tmpl);
+        tmpl.nparam = i;
+        tmpl.expand = stdmac_env;
+        tmpl.recursive = true;
+        nasm_newn(tmpl.params, tmpl.nparam);
+        tmpl.params[0].flags  = SPARM_STR|SPARM_CONDQUOTE;
+        if (i > 1)
+            tmpl.params[1].flags  = SPARM_GREEDY;
+        define_magic("%env", false, &tmpl);
+    }
+
     /* %find[i]() functions */
     for (i = 0; i < 2; i++) {
         static const char * const names[] = { "%findi", "%find" };
@@ -8424,6 +8570,26 @@ static void pp_start_stdmac(void)
     }
 }
 
+static void pp_add_limits_stdmac(void)
+{
+    int i;
+    Token *t = NULL;
+
+    for (i = LIMIT_MAX-1; i > 0; i--) {
+        t = make_tok_qstr(t, nasm_limit_name(i));
+        t = make_tok_char(t, ',');
+    }
+    t = make_tok_qstr(t, nasm_limit_name(0));
+
+    define_smacro("__?NASM_LIMITS?__", true, t, NULL);
+}
+
+static void pp_add_list_options_default_stdmac(void)
+{
+    define_smacro("__?LIST_OPTIONS_DEFAULT?__", true,
+                  get_list_options(cmdline_list_options), NULL);
+}
+
 static void pp_reset_stdmac(enum preproc_mode mode)
 {
     int apass;
@@ -8439,6 +8605,9 @@ static void pp_reset_stdmac(enum preproc_mode mode)
     pp_add_stdmac(&nasm_stdmac_version);
     pp_add_stdmac(ofmt->stdmac);
 
+    pp_add_limits_stdmac();
+
+    pp_add_list_options_default_stdmac();
     do_predef = true;
 
     /*
@@ -8529,6 +8698,36 @@ void pp_init(enum preproc_opt opt)
 {
     ppopt = opt;
     nasm_newn(use_loaded, use_package_count);
+}
+
+static Include *pop_include_stack(void)
+{
+    Include *i = istk;
+
+    if (i->fp)
+        fclose(i->fp);
+    if (i->conds) {
+        /*
+         * This should never happen for a builtin macro package,
+         *  but if it does, at least get an error message out...
+         */
+        nasm_fatal("expected `%%endif' before end of %s",
+                   i->fp ? "file" : "macro package");
+    }
+
+    istk = i->next;
+
+    if (!i->nolist)
+        lfmt->downlevel(LIST_INCLUDE);
+    if (!i->noline) {
+        struct src_location whereto
+            = istk ? istk->where : src_nowhere();
+        if (ppdbg & PDBG_INCLUDE)
+            dfmt->debug_include(false, whereto, i->where);
+        src_update(whereto);
+    }
+
+    return i;
 }
 
 /*
@@ -8698,25 +8897,8 @@ static Token *pp_tokline(void)
             /*
              * The current file/input has ended; work down the istk
              */
-            Include *i = istk;
+            Include *i = pop_include_stack();
 
-            if (i->fp)
-                fclose(i->fp);
-            if (i->conds)
-                nasm_fatal("expected `%%endif' before end of file");
-
-            istk = i->next;
-
-            if (!i->nolist)
-                lfmt->downlevel(LIST_INCLUDE);
-            if (!i->noline) {
-                struct src_location whereto
-                    = istk ? istk->where : src_nowhere();
-                if (ppdbg & PDBG_INCLUDE)
-                    dfmt->debug_include(false, whereto, i->where);
-                if (istk)
-                    src_update(istk->where);
-            }
 
             put_mmacro(&i->mstk.mstk);
             put_mmacro(&i->mstk.mmac);
@@ -8831,10 +9013,19 @@ void pp_cleanup_pass(void)
 {
     if (defining) {
         if (defining->name) {
-            nasm_nonfatal("end of file while still defining macro `%s'",
+            nasm_nonfatal("end of input while still defining macro `%s'",
                           defining->name);
         } else {
-            nasm_nonfatal("end of file while still in %%rep");
+            nasm_nonfatal("end of input while still in %%rep");
+        }
+
+        if (defining->refcnt != 0)
+        {
+            /* This can happen if a macro is ill formed without a correct ending
+             * and the macro is still referenced.
+             * In this case, we just set the refcnt to 0 to avoid a memory leak.
+             */
+            defining->refcnt = 0;
         }
 
         free_mmacro(defining);
@@ -8844,19 +9035,8 @@ void pp_cleanup_pass(void)
     while (cstk)
         ctx_pop();
     free_macros();
-    while (istk) {
-        Include *i = istk;
-        istk = istk->next;
-        fclose(i->fp);
-        if (!istk && (ppdbg & PDBG_INCLUDE)) {
-            /* Signal closing the top-level input file */
-            dfmt->debug_include(false, src_nowhere(), i->where);
-        }
-        nasm_free(i);
-    }
-    while (cstk)
-        ctx_pop();
-    src_set_fname(NULL);
+    while (istk)
+        nasm_free(pop_include_stack());
 
     if (ppdbg & PDBG_MMACROS)
         debug_macro_output();
@@ -9015,7 +9195,7 @@ make_tok_num_radix(Token *next, int64_t val, char radix, bool uns)
         upper = !(radix & 0x20);
     }
 
-    p += numstr(p, 64, uval, -1, base, upper);
+    p += numstr(p, sizeof(numbuf)-2, uval, -1, base, upper);
     next = new_Token(next, TOKEN_NUM, numbuf, p - numbuf);
 
     if (minus)

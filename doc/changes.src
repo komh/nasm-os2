@@ -30,9 +30,120 @@ It is the production version of NASM since 2025.
 \> That \c{JMPE} has apparently been wrong all these years is probably
    as good of a hint as any how much it has been actually used, but it
    \e{does} have the possibility of breaking virtual environments. In
-   that case, please file a bug report to \W{https://bugs.nasm.us/}
-   with details about the virtual environment, and we will figure out
-   a suitable solution.
+   that case, please file a bug report to
+   \W{https://bugs.nasm.us/}\c{https://bugs.nasm.us} with details about the
+   virtual environment, and we will figure out a suitable solution.
+
+\b Various build fixes. Fix the documentation not building on MacOS
+   because of the \c{cp} utility lacking \c{-u} there. Also fix not
+   building generally due to wrong link formatting. Another fix was a
+   typo in \c{compiler.h} related to a C++ check.
+
+\b Corrections to assembling encodings:
+
+\> Fix \c{CMP} allowing \c{LOCK} which is illegal.
+
+\> Correct multiple \c{AVX512} instructions such as \c{VCVTSD2SI},
+   \c{VCVTSD2USI}, \c{VCVTSS2SI}, \c{VCVTSS2USI}, \c{VCVTTSD2SI},
+   \c{VCVTTSD2USI}, \c{VCVTTSS2SI}, \c{VCVTTSS2USI}, \c{VGETEXPSH},
+   \c{VGETMANTSH}, \c{MOVDDUP}, \c{VMOVDDUP}.
+
+\> Fixed other encodings or instruction formats for instructions \c{UWRMSR},
+   \c{CMPSD}, \c{VCMPSS}, \c{V4FMADDSS}, \c{V4FNMADDSS}, \c{VCVTDQ2PH},
+   \c{VCVTPD2PH}, \c{VCVTPH2UDQ}, \c{VCVTQQ2PH}, \c{VCVTUDQ2PH}, \c{VCVTUQQ2PH},
+   \c{VGETEXPSH}, \c{VGETMANTSH}, \c{VRCPPH}, \c{VRSQRTPH}, \c{VCVTPH2BF8},
+   \c{VCVTPH2BF8S}, \c{VCVTPH2HF8}, \c{VCVTPH2HF8S}.
+
+\> Fixed typos in \c{VP4DPWSSD} mnemonic.
+
+\> Fixed \c{BYTE} and \c{WORD} operands getting the same encoding on
+   arithmetic instructions such as \c{CMP}.
+
+\> Fixed \c{PUSH} not assembling when used with a \c{DWORD} in 64-bit
+   mode. This is not a recommended syntax as the operand size is still
+   64 bits, but was permitted by earlier versions of NASM.
+
+\> Fix parsing of \c{$}-escaped symbols in directives (\c{GLOBAL},
+   \c{STATIC}, \c{EXTERN}, \c{REQUIRED}, \c{COMMON}).
+
+\b Corrections to disassembling:
+
+\> Shift instructions with the unity operand were getting disassembled to a zero
+   operand instead of one.
+
+\> \c{JMP}, \c{CALL} and \c{JMPE} disassembled incorrectly with the
+   register operands.
+
+\b Whole bunch of minor fixes to operand sizes, operand size prefixes. Changes
+   mostly return the behavior known from 2.16.03.
+
+\> \c{MOV [mem], label} would be accepted without size specifiers
+   which could cause unintended consequences. Raise an error if no
+   size was specified and one of the operands is a memory reference
+   and another operands is a label.
+
+\> \c{JMP NEAR} is now the same as \c{JMP STRICT NEAR} as the
+   \c{STRICT} is redundant here. \c{JMP WORD} on the other hand is
+   up for optimization as \c{NEAR} and \c{WORD} relate to different
+   things - jump lengths and operation sizes respectively.
+
+\> Using redundant (or not) but valid operands size prefixes was fixed on
+   instructions such as \c{IRET}, \c{PUSHF}, \c{POPF}, \c{PUSH} and \c{POP}.
+
+\> Using an operand size prefix on a \c{JMP} or \c{CALL} instruction
+   could generate an invalid instruction. This appears to have been a
+   long-standing bug. Specifying the operand size by specifying the
+   size of the immediate explicitly (e.g. \c{JMP DWORD label}) has
+   always worked correctly, however.
+
+\b Add support for C2y-style \c{\\o} escape sequences, braced escape
+   sequences, and as NASM extensions, decimal escape sequences
+   (\c{\\d}) and control-character escape sequences (\c{\\^}). See
+   \k{strings}.
+
+\b Fix generation of the short opcodes for \c{ADD}, \c{OR}, \c{ADC},
+   \c{SBB}, \c{AND}, \c{SUB}, \c{XOR}, and \c{CMP AL,imm8}.
+
+\b Fix truncation of the generated constant to 63 bits when invoking a
+   single-line macro when an argument is defined as \c{=/b} or
+   \c{=/ub}.
+
+\b Add an \c{%env()} preprocessor function as a more robust and
+   flexible alternative to the \c{%!} construct. See \k{f_env}.
+
+\b The maximum number of multi-line macro parameters is now a
+   configurable limit. See \k{opt-limit}.
+
+\b The \c{--limit-} options and \c{%pragma limit} now accept the
+   keywords \c{default}, \c{maximum}, and \c{reset}. See
+   \k{opt-limit}.
+
+\b Fix parsing of \c{seg:offs}-style \c{FAR} pointers in \c{EQU}.
+
+\b Fix the \c{%clear} preprocessor directive hanging when given parameters.
+
+\b The never properly implemented (or documented) preprocessor
+   directives \c{%rmacro} and \c{%irmacro} are now properly disabled; to
+   avoid breaking existing code, they fall back to \c{%macro} and
+   \c{%imacro} with a suitable warning.
+
+\> Programmers should \e{not} rely on this behavior: in the future,
+   these directives might actually be (properly) implemented.
+
+\b Fix a crash when \c{-M} directives were used in response files.
+
+\b New listing option \c{-Lc} to include the contents of \c{INCBIN}
+   files, see \k{opt-L}.
+
+\b New listing option \c{-Lt} to include the output from every
+   iteration of \c{TIMES} and \c{ALIGN} directives, see \k{opt-L}.
+
+\b The \c{%pragma list options} directive now support resetting
+   options to their command-line default, see \k{opt-L}.
+
+\b New predefined macros \c{__?LIST_OPTIONS?__} and
+   \c{__?LIST_OPTIONS_DEFAULT?__} to query the active and command-line
+   default listing options. See \k{opt-L}.
 
 
 \S{cl-3.01} Version 3.01

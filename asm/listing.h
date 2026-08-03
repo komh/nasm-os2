@@ -10,6 +10,21 @@
 
 #include "nasm.h"
 
+/* List options implied by -L+ */
+#define LIST_PLUS_OPTIONS "bdefFmps"
+
+/* Listing type values flags */
+enum list_type {
+    /* Flags for lfmt->line() */
+    LIST_READ,
+    LIST_MACRO,
+    LIST_INFO,
+    /* Flags for lfmt->uplevel() */
+    LIST_INCLUDE,
+    LIST_INCBIN,
+    LIST_TIMES
+};
+
 /*
  * List-file generators should look like this:
  */
@@ -46,7 +61,7 @@ struct lfmt {
      * If a line number is provided, print it; if the line number is
      * -1 then use the same line number as the previous call.
      */
-    void (*line)(int type, int32_t lineno, const char *line);
+    void (*line)(enum list_type type, int32_t lineno, const char *line);
 
     /*
      * Called to change one of the various levelled mechanisms in the
@@ -62,12 +77,12 @@ struct lfmt {
      * macro, so anything under that level won't be expanded unless
      * it includes another file.
      */
-    void (*uplevel)(int type, int64_t size);
+    void (*uplevel)(enum list_type type, int64_t size);
 
     /*
      * Reverse the effects of uplevel.
      */
-    void (*downlevel)(int type);
+    void (*downlevel)(enum list_type type);
 
     /*
      * Called on a warning or error, with the error message.
@@ -93,7 +108,7 @@ extern bool user_nolist;
  * These are simple bitmasks of ASCII-64 mapping directly to option
  * letters.
  */
-extern uint64_t list_options, active_list_options;
+extern uint64_t list_options, active_list_options, cmdline_list_options;
 
 /*
  * This maps the characters a-z, A-Z and 0-9 onto a 64-bit bitmask.
@@ -107,13 +122,10 @@ extern uint64_t list_options, active_list_options;
  * This isn't particularly efficient code, but just about every
  * instance of it should be fed a constant, so the entire function can
  * be precomputed at compile time. The only cases where the full
- * computation is needed is when parsing the -L option or %pragma list
- * options, neither of which is in any way performance critical.
- *
- * The character + represents ALL listing options except -Lw (flush
- * after every line.)
+ * computation is needed is in list_update_options(), which is not
+ * performance critical.
  */
-static inline const_func uint64_t list_option_mask_val(unsigned char x)
+static inline const_func uint64_t list_option_mask(unsigned char x)
 {
     if (x >= 'a') {
         if (x > 'z')
@@ -134,13 +146,7 @@ static inline const_func uint64_t list_option_mask_val(unsigned char x)
     return UINT64_C(1) << x;
 }
 
-static inline const_func uint64_t list_option_mask(unsigned char x)
-{
-    if (x == '+')
-        return ~(list_option_mask_val('w') | 3);
-    else
-        return list_option_mask_val(x);
-}
+#define LIST_ALL_OPTIONS_MASK (~UINT64_C(3))
 
 /* Return true if the listing engine is active and a certain option is set. */
 static inline pure_func bool list_option(unsigned char x)
@@ -159,6 +165,9 @@ static inline pure_func bool list_active(void)
 {
     return (active_list_options & 1);
 }
+
+/* Change listing options */
+void list_update_options(const char *str, bool from_cmdline);
 
 /* Pragma handler */
 enum directive_result list_pragma(const struct pragma *);

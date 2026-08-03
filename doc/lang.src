@@ -442,7 +442,6 @@ quotes allows double quotes to appear within it and vice versa); the
 contents of those are represented verbatim.  Strings enclosed in
 backquotes support C-style \c{\\}-escapes for special characters.
 
-
 The following \i{escape sequences} are recognized by backquoted strings:
 
 \c       \'          single quote (')
@@ -463,6 +462,24 @@ The following \i{escape sequences} are recognized by backquoted strings:
 \c       \u1234      4 hexadecimal digits - Unicode character
 \c       \U12345678  8 hexadecimal digits - Unicode character
 
+NASM 3.02 added the following additional sequences:
+
+\c       \o377       Up to 3 octal digits - literal byte (from C2y)
+\c       \d255       Up to 3 decimal digits - literal byte (NASM extension)
+\c       \^?         ASCII DEL (\d127, \177)
+\c       \^X         Convert X to a control character (e.g. \cA = \ca = \001)
+
+Since NASM 3.02, the numeric escape sequences starting with \c{\\x},
+\c{\\o}, \c{\\d} or \c{\\u} can have their argument enclosed in curly
+braces to delimit their length, instead of terminating after a certain
+number of digits or a non-digit another character:
+
+\c       \x{FF}      Hexadecimal, literal byte
+\c       \o{377}     Octal, literal byte
+\c       \d{255}     Decimal, literal byte
+\c       \u{1234}    Unicode character
+\c       \u{12345}   Unicode character
+
 All other escape sequences are reserved.  Note that \c{\\0}, meaning a
 \c{NUL} character (ASCII 0), is a special case of the octal escape
 sequence.
@@ -471,6 +488,8 @@ sequence.
 \i{UTF-8}.  For example, the following lines are all equivalent:
 
 \c       db `\u263a`            ; UTF-8 smiley face
+\c       db `\U0000263a`        ; UTF-8 smiley face
+\c       db `\u{263a}`          ; UTF-8 smiley face
 \c       db `\xe2\x98\xba`      ; UTF-8 smiley face
 \c       db 0E2h, 098h, 0BAh    ; UTF-8 smiley face
 
@@ -691,13 +710,13 @@ characters.
 
 \S{expbor}: \i\c{||}: \i{Boolean OR} Operator
 
-The \c{||} operator gives a boolean OR: it evaluates to 1 if both sides of
-the expression are nonzero, otherwise 0.
+The \c{||} operator gives a boolean OR: it evaluates to 1 if either side of
+the expression is nonzero, otherwise 0.
 
 
 \S{expbxor}: \i\c{^^}: \i{Boolean XOR} Operator
 
-The \c{^^} operator gives a boolean XOR: it evaluates to 1 if any one side of
+The \c{^^} operator gives a boolean XOR: it evaluates to 1 if exactly one side of
 the expression is nonzero, otherwise 0.
 
 
@@ -973,6 +992,7 @@ NASM has the capacity to define other special symbols beginning with
 a double period: for example, \c{..start} is used to specify the
 entry point in the \c{obj} output format (see \k{dotdotstart}),
 \c{..imagebase} is used to find out the offset from a base address
-of the current image in the \c{win64} output format (see \k{win64pic}).
+of the current image in the \c{win64} output format (see \k{win64pic}),
+\c{..symtab} is used to emit the COFF symbol table index (see \k{win32wrt}).
 So just keep in mind that symbols beginning with a double period are
 special.

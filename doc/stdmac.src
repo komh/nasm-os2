@@ -184,6 +184,20 @@ clock:
 \c       __?UTC_TIME_NUM?__     210042
 \c       __?POSIX_TIME?__       1262293242
 
+
+\H{nasm_limits} \i\c{__?NASM_LIMITS?__}: List of Resource Limits
+
+The standard macro \c{__?NASM_LIMITS?__} is defined as a
+comma-separated list of quoted strings corresponding to all resource
+limits defined in the current version of NASM. It also indicates the
+availability of the \c{%limit()} function and the keywords
+\c{default}, \c{maximum}, and \c{reset} for \c{%pragma limit}.
+
+See \k{opt-limit} and \c{f_limit}.
+
+\c{__?NASM_LIMITS?__} is defined since NASM 3.02.
+
+
 \H{has_ifdirective} \i\c{__?NASM_HAS_IFDIRECTIVE?__}: Directive
 Probing Support
 
@@ -212,6 +226,20 @@ For example, if the \c{altreg} package is included (see
 \k{pkg_altreg}), then the macro \c{__?USE_ALTREG?__} is defined.
 
 See also the \c{%ifusable} and \c{%ifusing} directives, \k{ifusing}.
+
+
+\H{list_options_macro} \i\c{__?LIST_OPTIONS?__}: Current Listing Options
+
+Contains a quoted string with the listing options currently in
+effect. See \k{opt-L}.
+
+
+\H{list_options_default_macro} \i\c{__?LIST_OPTIONS_DEFAULT?__}:
+Default Listing Options
+
+Contains a quoted string with the listing options originally specified
+by the user on the command line.  See \k{opt-L}.
+
 
 \H{pass_macro} \i\c{__?PASS?__}: Assembly Pass
 

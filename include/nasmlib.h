@@ -103,6 +103,29 @@ char * safe_alloc nasm_strcat(const char *one, const char *two);
 char * safe_alloc end_with_null nasm_strcatn(const char *one, ...);
 
 /*
+ * Replace a string in a string pointer variable with a nasm_strdup()
+ * copy of the argument on the right, freeing the contents of the
+ * previous contents of the variable if non-NULL.
+ *
+ * If *str is NULL, simply return the old value of *ptrp.
+ */
+char *nasm_strdupto(char **ptrp, const char *str);
+
+/*
+ * Similar, but the new pointer must already have been heap allocated
+ * by the creating function.
+ */
+static inline char *nasm_strto(char **ptrp, char *str)
+{
+    char *ptr = *ptrp;
+    if (!str)
+        return ptr;
+    if (ptr)
+        nasm_free(ptr);
+    return *ptrp = str;
+}
+
+/*
  * nasm_[v]asprintf() are variants of the semi-standard [v]asprintf()
  * functions, except that we return the pointer instead of a count.
  * The size of the string (including the final NUL!) is available
@@ -136,8 +159,25 @@ static inline size_t nasm_last_string_size(void)
     return _nasm_last_string_size;
 }
 
-/* Statically assert the argument is a pointer without evaluating it */
-#define nasm_assert_pointer(p) ((void)sizeof(*(p)))
+/*
+ * All zero data buffer
+ */
+#define ZERO_BUF_SIZE 65536     /* Default value */
+#if defined(BUFSIZ) && (BUFSIZ > ZERO_BUF_SIZE)
+# undef ZERO_BUF_SIZE
+# define ZERO_BUF_SIZE BUFSIZ
+#endif
+extern const uint8_t zero_buffer[ZERO_BUF_SIZE];
+
+/*
+ * Statically assert the argument is a pointer without evaluating it.
+ * ? : requires that the types on both sides are compatible, and
+ * const volatile void * is compatible with any pointer type.
+ * Avoid a simple cast from NULL because it might make some compilers
+ * confused; a pointer to any object works there.
+ */
+#define nasm_assert_pointer(p) \
+    ((void)sizeof(1 ? (p) : (const volatile void *)&zero_buffer))
 
 #define nasm_new(p) ((p) = nasm_zalloc(sizeof(*(p))))
 #define nasm_newn(p,n) ((p) = nasm_calloc((n), sizeof(*(p))))
@@ -273,6 +313,22 @@ static inline unsigned int numvalue(unsigned char c)
     return c >= 'a' ? c - 'a' + 10 : c - '0';
 }
 
+/* The same except returns -1U for non-digits, so it can be directly
+ * compared against the base used to test for validity. */
+static inline unsigned int numvalue_chk(unsigned char c)
+{
+    unsigned int v;
+    v = c - '0';
+    if (v < 10)
+        return v;
+
+    v = (c | 0x20) - 'a';
+    if (v < 26)
+        return v + 10;
+
+    return -1U;
+}
+
 /*
  * Convert a string into a number, using NASM number rules. Sets
  * `*error' to true if an error occurs, and false otherwise.
@@ -335,9 +391,10 @@ static inline const char *nasm_digit_chars(bool ucase)
 int32_t seg_alloc(void);
 
 /*
- * Add/replace or remove an extension to the end of a filename
+ * Add/replace or remove an extension to the end of a filename;
+ * returns a newly allocated buffer with the modified filename.
  */
-const char *filename_set_extension(const char *inname, const char *extension);
+char *filename_set_extension(const char *inname, const char *extension);
 
 /*
  * Utility macros...
@@ -469,13 +526,6 @@ void nasm_set_binary_mode(FILE *f);
 
 /* Probe for existence of a file */
 bool nasm_file_exists(const char *filename);
-
-#define ZERO_BUF_SIZE 65536     /* Default value */
-#if defined(BUFSIZ) && (BUFSIZ > ZERO_BUF_SIZE)
-# undef ZERO_BUF_SIZE
-# define ZERO_BUF_SIZE BUFSIZ
-#endif
-extern const uint8_t zero_buffer[ZERO_BUF_SIZE];
 
 /* Missing fseeko/ftello */
 #ifndef HAVE_FSEEKO

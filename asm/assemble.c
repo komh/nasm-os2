@@ -75,12 +75,11 @@ enum match_result {
 static int64_t assemble(insn *instruction);
 static int64_t insn_size(insn *instruction);
 
-static int64_t calcsize(insn *, const struct itemplate *);
+static int64_t calcsize(insn *);
 static int64_t calcsize_speculative(const insn *, const struct itemplate *);
 static int emit_prefixes(struct out_data *data, const insn *ins);
 static void gencode(struct out_data *data, insn *ins);
-static enum match_result find_match(const struct itemplate **tempp,
-                                    insn *instruction);
+static enum match_result find_match(insn *instruction);
 static enum match_result matches(const struct itemplate *, const insn *);
 static opflags_t regflag(const operand *);
 static int32_t regval(const operand *);
@@ -872,10 +871,22 @@ static void out_eops(struct out_data *data, const extop *e)
 /* This is totally just a wild guess what is reasonable... */
 #define INCBIN_MAX_BUF (ZERO_BUF_SIZE * 16)
 
+static void
+list_add_template_info(const insn *ins)
+{
+    char *buf;
+    (void)ins;
+
+    buf = nasm_asprintf(" ;;; used template %s:%d from insns.xda:%u",
+                        nasm_insn_names[ins->opcode], ins->itempindex,
+                        ins->itemp->xdaline);
+    lfmt->line(LIST_INFO, -1, buf);
+    nasm_free(buf);
+}
+
 static int64_t assemble(insn *instruction)
 {
     struct out_data data;
-    const struct itemplate *temp;
     enum match_result m;
     const int64_t start = instruction->loc.offset;
 
@@ -892,6 +903,7 @@ static int64_t assemble(insn *instruction)
         const char *fname = instruction->eops->val.string.data;
         FILE *fp;
         size_t t = instruction->times; /* INCBIN handles TIMES by itself */
+        bool need_downlevel_times;
         off_t base = 0;
         off_t len;
         const void *map = NULL;
@@ -930,7 +942,6 @@ static int64_t assemble(insn *instruction)
         }
 
         lfmt->set_offset(data.loc.offset);
-        lfmt->uplevel(LIST_INCBIN, len);
 
         if (!len)
             goto end_incbin;
@@ -942,6 +953,7 @@ static int64_t assemble(insn *instruction)
             buf = nasm_malloc(blk);
         }
 
+        need_downlevel_times = false;
         while (t--) {
             /*
              * Consider these irrelevant for INCBIN, since it is fully
@@ -954,6 +966,8 @@ static int64_t assemble(insn *instruction)
             data.insoffs = 0;
             data.inslen = 0;
 
+            lfmt->uplevel(LIST_INCBIN, len);
+
             if (map) {
                 out_rawdata(&data, map, len);
             } else if ((off_t)m == len) {
@@ -964,31 +978,39 @@ static int64_t assemble(insn *instruction)
                 if (fseeko(fp, base, SEEK_SET) < 0 || ferror(fp)) {
                     nasm_nonfatal("`incbin': unable to seek on file `%s'",
                                   fname);
-                    goto end_incbin;
-                }
-                while (l > 0) {
-                    m = fread(buf, 1, l < (off_t)blk ? (size_t)l : blk, fp);
-                    if (!m || feof(fp)) {
-                        /*
-                         * This shouldn't happen unless the file
-                         * actually changes while we are reading
-                         * it.
-                         */
-                        nasm_nonfatal("`incbin': unexpected EOF while"
-                                      " reading file `%s'", fname);
-                        goto end_incbin;
+                    t = 0;      /* No more iterations */
+                } else {
+                    while (l > 0) {
+                        m = fread(buf, 1, l < (off_t)blk ? (size_t)l : blk, fp);
+                        if (!m || feof(fp)) {
+                            /*
+                             * This shouldn't happen unless the file
+                             * actually changes while we are reading
+                             * it.
+                             */
+                            nasm_nonfatal("`incbin': unexpected EOF while"
+                                          " reading file `%s'", fname);
+                            t = 0;      /* No more iterations */
+                            break;
+                        } else {
+                            out_rawdata(&data, buf, m);
+                            l -= m;
+                        }
                     }
-                    out_rawdata(&data, buf, m);
-                    l -= m;
                 }
             }
+
+            lfmt->downlevel(LIST_INCBIN);
+
+            if (t && !need_downlevel_times) {
+                lfmt->uplevel(LIST_TIMES, instruction->times);
+                need_downlevel_times = true;
+            }
         }
-    end_incbin:
-        lfmt->downlevel(LIST_INCBIN);
-        if (instruction->times > 1) {
-            lfmt->uplevel(LIST_TIMES, instruction->times);
+        if (need_downlevel_times)
             lfmt->downlevel(LIST_TIMES);
-        }
+
+    end_incbin:
         if (ferror(fp)) {
             nasm_nonfatal("`incbin': error while"
                           " reading file `%s'", fname);
@@ -1008,10 +1030,15 @@ static int64_t assemble(insn *instruction)
         /* Pre-match instruction structure update */
         insn_early_setup(instruction);
 
-        m = find_match(&temp, instruction);
+        m = find_match(instruction);
 
         if (m >= MOK_GOOD) {
+            const struct itemplate * const temp = instruction->itemp;
+
             /* Matches! */
+            if (list_option('X'))
+                list_add_template_info(instruction);
+
             if (unlikely(itemp_has(temp, IF_OBSOLETE))) {
                 errflags warning;
                 const char *whathappened;
@@ -1043,7 +1070,7 @@ static int64_t assemble(insn *instruction)
                           whathappened, validity);
             }
 
-            data.inslen = calcsize(instruction, temp);
+            data.inslen = calcsize(instruction);
 
             /* This can happen if the instruction generated an error */
             if (data.inslen <= 0)
@@ -1229,7 +1256,6 @@ static int64_t len_extops(const extop *e)
 
 static int64_t insn_size(insn *instruction)
 {
-    const struct itemplate *temp;
     enum match_result m;
     int64_t isize = 0;
 
@@ -1277,13 +1303,13 @@ static int64_t insn_size(insn *instruction)
         /* Pre-matching setup */
         insn_early_setup(instruction);
 
-        m = find_match(&temp, instruction);
+        m = find_match(instruction);
         if (m < MOK_GOOD) {
             no_match_error(m, instruction);
             return -1;              /* No match */
         }
 
-        isize = calcsize(instruction, temp);
+        isize = calcsize(instruction);
         debug_set_type(instruction);
         isize = merge_resb(instruction, isize);
 
@@ -1376,7 +1402,7 @@ static int ea_evex_flags(insn *ins, const struct operand *opy)
  * Returns < 0 if generating the instruction would throw an error.
  */
 static int64_t
-calcsize_speculative(const insn *ins, const struct itemplate * const temp)
+calcsize_speculative(const insn *ins, const struct itemplate *itemp)
 {
     int64_t isize;
     insn tmpins;
@@ -1384,9 +1410,10 @@ calcsize_speculative(const insn *ins, const struct itemplate * const temp)
 
     tmpins = *ins;
     tmpins.dummy = true;
+    tmpins.itemp = itemp;
     hold = nasm_error_hold_push();
 
-    isize = calcsize(&tmpins, temp);
+    isize = calcsize(&tmpins);
 
     if (nasm_error_hold_pop(hold, false) >= ERR_NONFATAL)
         return -1;
@@ -1405,8 +1432,9 @@ calcsize_speculative(const insn *ins, const struct itemplate * const temp)
  * errors for invalid code. Use calcsize_speculative() if it is necessary
  * to calculate the size of a *potential* instruction.
  */
-static int64_t calcsize(insn *ins, const struct itemplate *temp)
+static int64_t calcsize(insn *ins)
 {
+    const struct itemplate * const temp = ins->itemp;
     const int bits = ins->bits;
     const uint8_t *codes = temp->code;
     int64_t length = 0;
@@ -1426,8 +1454,6 @@ static int64_t calcsize(insn *ins, const struct itemplate *temp)
     ins->evex    = 0;		/* Ensure EVEX is reset */
     ins->vexreg  = 0;           /* No V register */
     ins->vex_cm  = 0;           /* No implicit map */
-    ins->bits    = bits;        /* Execution mode (default asize) */
-    ins->itemp   = temp;        /* Instruction template */
     eat = EA_SCALAR;            /* Expect a scalar EA */
 
     /* Default operand size (prefixes are handled in the byte code) */
@@ -1475,7 +1501,7 @@ static int64_t calcsize(insn *ins, const struct itemplate *temp)
             if (opx->type & (BITS16 | BITS32 | BITS64))
                 length += (opx->type & BITS16) ? 2 : 4;
             else
-                length += (bits == 16) ? 2 : 4;
+                length += (ins->op_size == 16) ? 2 : 4;
             break;
 
         case4(040):
@@ -1502,7 +1528,7 @@ static int64_t calcsize(insn *ins, const struct itemplate *temp)
             if (opx->type & (BITS16 | BITS32 | BITS64))
                 length += (opx->type & BITS16) ? 2 : 4;
             else
-                length += (bits == 16) ? 2 : 4;
+                length += (ins->op_size == 16) ? 2 : 4;
             break;
 
         case4(070):
@@ -2441,7 +2467,7 @@ static void gencode(struct out_data *data, insn *ins)
             if (opx->type & (BITS16 | BITS32))
                 size = (opx->type & BITS16) ? 2 : 4;
             else
-                size = (bits == 16) ? 2 : 4;
+                size = (ins->op_size == 16) ? 2 : 4;
             out_imm(data, opx, size, OUT_WRAP);
             break;
 
@@ -2477,7 +2503,7 @@ static void gencode(struct out_data *data, insn *ins)
             if (opx->type & (BITS16 | BITS32 | BITS64))
                 size = (opx->type & BITS16) ? 2 : 4;
             else
-                size = (bits == 16) ? 2 : 4;
+                size = (ins->op_size == 16) ? 2 : 4;
 
             out_reladdr(data, opx, size);
             break;
@@ -2903,17 +2929,18 @@ static uint32_t op_evexflags(const operand * o, uint32_t mask)
     return evexflags(o->decoflags, mask);
 }
 
-static enum match_result find_match(const struct itemplate **tempp,
-                                    insn *instruction)
+static enum match_result find_match(insn *instruction)
 {
     const int bits = instruction->bits;
     const struct itemplate_list *templist;
     const struct itemplate *temp;
-    const struct itemplate *best = NULL;
+    const struct itemplate *best;
     enum match_result m, merr;
-    int this_good;
     int rex = instruction->prefixes[PPS_REX];
-    unsigned int n;
+    int n, i, besti;
+
+    instruction->itemp = best = NULL;
+    instruction->itempindex = besti = -1;
 
     /* Impossible encoding request? */
     if (bits != 64) {
@@ -2922,31 +2949,29 @@ static enum match_result find_match(const struct itemplate **tempp,
     }
 
     merr = MERR_INVALOP;
-    best = NULL;
-    this_good = 0;
 
     templist = &nasm_instructions[instruction->opcode];
     n    = templist->ntemp;
     temp = templist->temp;
 
-    while (n--) {
+    for (i = 0; i < n; i++) {
         m = matches(temp, instruction);
         if (m > merr) {
             best = temp;
+            besti = i;
             merr = m;
-            this_good = 1;
             if (merr == MOK_GOOD)
                 break;
-        } else if (m == merr) {
-            this_good++;
         }
         temp++;
     }
 
-    if (merr >= MOK_FIRST)
-        merr = MOK_GOOD;        /* Fuzzy match but valid */
-
-    *tempp = best;
+    if (merr >= MOK_FIRST) {
+        /* If this was a fuzzy match it is confirmed now */
+        merr = MOK_GOOD;
+        instruction->itemp = best;
+        instruction->itempindex = besti;
+    }
     return merr;
 }
 

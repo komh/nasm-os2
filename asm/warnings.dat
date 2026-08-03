@@ -222,10 +222,19 @@ pp-open-string [on] unterminated string
     Warns that a quoted string without a closing quotation
     mark was encountered during preprocessing.
 
-pp-rep-negative [on] regative \c{%rep} count
+pp-rep-negative [on] negative \c{%rep} count
 =negative-rep
     Warns about a negative count given to the \c{%rep}
     preprocessor directive.
+
+pp-reserved [on] reserved unimplemented preprocessor directive
+    Warns that a preprocessor directive which was inadvertently
+    permitted in earlier versions of NASM without having been properly
+    implemented was seen in the source code. This currently applies to
+    the \i\c{%rmacro} (treated as \c{%macro}) and \i\c{%irmacro}
+    (treated as \c{%imacro}) directives. These directive names are
+    reserved and may be properly implemented in the future, changing
+    the meaning of the source code.  directive is
 
 pp-sel-range [on] \c{%sel()} argument out of range
     Warns that the \c{%sel()} preprocessor function was passed
@@ -308,7 +317,7 @@ prefix-lock-xchg [on] superfluous \c{LOCK} prefix on \c{XCHG} instruction
 
 prefix-opsize [on] invalid operand size prefix
     Warns that an operand prefix (\c{o16}, \c{o32}, \c{o64},
-    \c{osp}) invalid for the specified instruction has been specified.
+    \c{osp}) is invalid for the specified instruction has been specified.
     The operand prefix will be ignored by the assembler.
 
 prefix-seg [on] segment prefix ignored in 64-bit mode

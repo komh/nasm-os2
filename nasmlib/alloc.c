@@ -74,10 +74,8 @@ void *nasm_realloc(void *q, size_t size)
 
 void nasm_free(void *q)
 {
-    if (q){
+    if (q)
         free(q);
-	q = NULL;
-    }
 }
 
 char *nasm_strdup(const char *s)
@@ -99,6 +97,17 @@ char *nasm_strndup(const char *s, size_t len)
     p = nasm_malloc(len+1);
     p[len] = '\0';
     return memcpy(p, s, len);
+}
+
+char *nasm_strdupto(char **ptrp, const char *str)
+{
+    char *ptr = *ptrp;
+    if (str) {
+        if (ptr)
+            nasm_free(ptr);
+        *ptrp = ptr = nasm_strdup(str);
+    }
+    return ptr;
 }
 
 char *nasm_strcat(const char *one, const char *two)

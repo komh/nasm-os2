@@ -50,6 +50,7 @@ static void help(FILE *out, const char *what);
 
 static bool using_debug_info;
 static const char *debug_format;
+static bool debug_format_owned;
 
 #ifndef ABORT_ON_PANIC
 # define ABORT_ON_PANIC 0
@@ -107,8 +108,8 @@ static unsigned int operating_mode;
 /* Dependency flags */
 static bool depend_emit_phony = false;
 static bool depend_missing_ok = false;
-static const char *depend_target = NULL;
-static const char *depend_file = NULL;
+static char *depend_target = NULL;
+static char *depend_file = NULL;
 struct strlist *depend_list;
 
 static inline bool terminate_after_phase(void)
@@ -129,26 +130,74 @@ static char *(*quote_for_make)(const char *) = quote_for_pmake;
  * current age of the universe for this limit to be reached even on
  * much faster CPUs than currently exist.
 */
-#define LIMIT_MAX_VAL	(INT64_MAX >> 1)
-
-int64_t nasm_limit[LIMIT_MAX+1];
+int64_t nasm_limit[LIMIT_MAX];
+static int64_t nasm_limit_from_cmdline[LIMIT_MAX];
 
 struct limit_info {
     const char *name;
     const char *help;
-    int64_t default_val;
+    int64_t default_val;        /* Default, or 0 for maximum */
+    int64_t max_val;            /* Absolute maximum, or 0 for LIMIT_MAX_VAL */
 };
 /* The order here must match enum nasm_limit in nasm.h */
-static const struct limit_info limit_info[LIMIT_MAX+1] = {
-    { "passes", "total number of passes", LIMIT_MAX_VAL },
-    { "stalled-passes", "number of passes without forward progress", 1000 },
-    { "macro-levels", "levels of macro expansion", 10000 },
-    { "macro-tokens", "tokens processed during single-line macro expansion", 10000000 },
-    { "mmacros", "multi-line macros before final return", 100000 },
-    { "rep", "%rep count", 1000000 },
-    { "eval", "expression evaluation descent", 8192 },
-    { "lines", "total source lines processed", 2000000000 }
+static const struct limit_info limit_info[LIMIT_MAX] = {
+    { "passes", "total number of passes", 0, 0 },
+    { "stalled-passes", "number of passes without forward progress", 1000, 0 },
+    { "macro-levels", "levels of macro expansion", 10000, 0 },
+    { "macro-tokens", "tokens processed during single-line macro expansion",
+      10000000, 0 },
+    { "mmacros", "multi-line macros before final return",
+      100000, 0 },
+    { "rep", "%rep count", 1000000, 0 },
+    { "eval", "expression evaluation descent", 8192, 0 },
+    { "lines", "total source lines processed", 2000000000, 0 },
+    { "params", "multi-line macro parameter count", 16383, INT_MAX >> 1 }
 };
+
+static int64_t limit_default(enum nasm_limit limit)
+{
+    const struct limit_info *l;
+    int64_t v, m;
+
+    if (limit >= LIMIT_MAX)
+        return 0;
+    l = &limit_info[limit];
+
+    m = l->max_val;
+    if (!m || m > LIMIT_MAX_VAL)
+        m = LIMIT_MAX_VAL;
+
+    v = l->default_val;
+    return (!v || v > m) ? m : v;
+}
+
+static int64_t limit_max(enum nasm_limit limit)
+{
+    const struct limit_info *l;
+    int64_t m;
+
+    if (limit >= LIMIT_MAX)
+        return 0;
+    l = &limit_info[limit];
+
+    m = l->max_val;
+    if (!m || m > LIMIT_MAX_VAL)
+        m = LIMIT_MAX_VAL;
+
+    return m;
+}
+
+static const char *limit_str(int64_t limit_val)
+{
+    static char buf[3*sizeof(limit_val)+3]; /* Excessive but safe */
+
+    if (limit_val < LIMIT_MAX_VAL) {
+        snprintf(buf, sizeof buf, "%"PRId64, limit_val);
+        return buf;
+    } else {
+        return "unlimited";
+    }
+}
 
 static void set_default_limits(void)
 {
@@ -156,15 +205,15 @@ static void set_default_limits(void)
     size_t rl;
     int64_t new_limit;
 
-    for (i = 0; i <= LIMIT_MAX; i++)
-        nasm_limit[i] = limit_info[i].default_val;
+    for (i = 0; i < LIMIT_MAX; i++)
+        nasm_limit[i] = limit_default(i);
 
     /*
      * Try to set a sensible default value for the eval depth based
      * on the limit of the stack size, if knowable...
      */
     rl = nasm_get_stack_size_limit();
-    new_limit = rl / (128 * sizeof(void *)); /* Sensible heuristic */
+    new_limit = rl / (128 * sizeof(void *)); /* Sensible??? heuristic */
     if (new_limit < nasm_limit[LIMIT_EVAL])
         nasm_limit[LIMIT_EVAL] = new_limit;
 }
@@ -173,7 +222,7 @@ enum directive_result
 nasm_set_limit(const char *limit, const char *valstr)
 {
     int i;
-    int64_t val;
+    int64_t val, init_val, default_val, max_val;
     bool rn_error;
     int errlevel;
 
@@ -182,11 +231,11 @@ nasm_set_limit(const char *limit, const char *valstr)
     if (!valstr)
         valstr = "";
 
-    for (i = 0; i <= LIMIT_MAX; i++) {
+    for (i = 0; i < LIMIT_MAX; i++) {
         if (!nasm_stricmp(limit, limit_info[i].name))
             break;
     }
-    if (i > LIMIT_MAX) {
+    if (i >= LIMIT_MAX) {
         if (not_started())
             errlevel = ERR_WARNING|WARN_OTHER|ERR_USAGE;
         else
@@ -195,24 +244,88 @@ nasm_set_limit(const char *limit, const char *valstr)
         return DIRR_ERROR;
     }
 
-    if (!nasm_stricmp(valstr, "unlimited")) {
-        val = LIMIT_MAX_VAL;
+    max_val = limit_max(i);
+    default_val = limit_default(i);
+    init_val = nasm_limit_from_cmdline[i];
+    if (!init_val)
+        init_val = default_val;
+
+    if (!strcmp(valstr, "*") ||
+        !nasm_stricmp(valstr, "reset") ||
+        !nasm_stricmp(valstr, "init")) {
+        val = init_val;
+    } else if (!nasm_stricmp(valstr, "default")) {
+        val = default_val;
+    } else if (!nasm_stricmp(valstr, "unlimited") ||
+               !nasm_stricmp(valstr, "maximum") ||
+               !nasm_stricmp(valstr, "max")) {
+        val = max_val;
     } else {
+        if (not_started())
+            errlevel = ERR_WARNING|WARN_OTHER|ERR_USAGE;
+        else
+            errlevel = ERR_WARNING|WARN_PRAGMA_BAD;
+
         val = readnum(valstr, &rn_error);
         if (rn_error || val < 0) {
-            if (not_started())
-                errlevel = ERR_WARNING|WARN_OTHER|ERR_USAGE;
-            else
-                errlevel = ERR_WARNING|WARN_PRAGMA_BAD;
-            nasm_error(errlevel, "invalid limit value: `%s'", valstr);
+            nasm_error(errlevel, "invalid limit value: `%s %s'",
+                       limit, valstr);
             return DIRR_ERROR;
         }
-        if (val > LIMIT_MAX_VAL)
-            val = LIMIT_MAX_VAL;
+
+        if (!val)
+            val = init_val;
+
+        if (val > max_val) {
+            val = max_val;
+            if (max_val < LIMIT_MAX_VAL) {
+                nasm_error(errlevel,
+                           "excessive limit value `%s %s' capped to %"PRId64,
+                           limit, valstr, max_val);
+                /* ... but proceed after the warning ... */
+            }
+        }
     }
 
     nasm_limit[i] = val;
     return DIRR_OK;
+}
+
+int64_t nasm_get_limit(const char *limit, enum get_limit_which which)
+{
+    int i;
+
+    for (i = 0; i < LIMIT_MAX; i++) {
+        if (!nasm_stricmp(limit, limit_info[i].name)) {
+            switch (which) {
+            case GET_LIMIT_CURRENT:
+                return nasm_limit[i];
+            case GET_LIMIT_INIT:
+                return nasm_limit_from_cmdline[i];
+            case GET_LIMIT_DEFAULT:
+                return limit_default(i);
+            case GET_LIMIT_MAX:
+                return limit_max(i);
+            default:
+                return 0;
+            }
+        }
+    }
+
+    return 0;
+}
+
+const char *nasm_limit_name(enum nasm_limit i)
+{
+    if (i >= LIMIT_MAX)
+        return NULL;
+
+    return limit_info[i].name;
+}
+
+static void reset_limits_before_pass(void)
+{
+    memcpy(nasm_limit, nasm_limit_from_cmdline, sizeof nasm_limit);
 }
 
 int64_t switch_segment(int32_t segment)
@@ -532,8 +645,9 @@ int main(int argc, char **argv)
     if (terminate_after_phase())
         return 1;
 
-    /* Save away the default state of warnings */
+    /* Save away the default states of warnings and limits */
     error_init();
+    memcpy(nasm_limit_from_cmdline, nasm_limit, sizeof nasm_limit);
 
     /* Dependency filename if we are also doing other things */
     if (!depend_file && (operating_mode & ~OP_DEPEND)) {
@@ -608,8 +722,8 @@ int main(int argc, char **argv)
                     file_name = where.filename;
                     linnum = -1; /* Force a new %line statement */
                     lineinc = file_name ? 1 : 0;
-                    nasm_free(quoted_file_name);
-                    quoted_file_name = nasm_quote_filename(file_name);
+                    nasm_strto(&quoted_file_name,
+                               nasm_quote_filename(file_name));
                 } else if (lineinc) {
                     if (linnum + lineinc == where.lineno) {
                         /* Add one blank line to account for increment */
@@ -629,17 +743,16 @@ int main(int argc, char **argv)
                 }
 
                 /* Skip blank lines if we will need a %line anyway */
-                if (linnum == -1 && !line[0])
-                    continue;
-
-                if (linnum != where.lineno) {
-                    fprintf(ofile, "%%line %"PRId32"%+"PRId32" %s\n",
-                            where.lineno, lineinc, quoted_file_name);
+                if (*line || linnum != -1) {
+                    if (linnum != where.lineno) {
+                        fprintf(ofile, "%%line %"PRId32"%+"PRId32" %s\n",
+                                where.lineno, lineinc, quoted_file_name);
+                    }
+                    linnum = where.lineno + lineinc;
+                    fputs(line, ofile);
+                    fputc('\n', ofile);
                 }
-                linnum = where.lineno + lineinc;
-
-                fputs(line, ofile);
-                fputc('\n', ofile);
+                nasm_free(line);
             }
 
             nasm_free(quoted_file_name);
@@ -682,6 +795,8 @@ int main(int argc, char **argv)
     stdscan_cleanup();
     src_free();
     strlist_free(&include_path);
+    nasm_free(depend_file);
+    nasm_free(depend_target);
 
     return terminate_after_phase();
 }
@@ -723,7 +838,8 @@ static void copy_filename(const char **dst, const char *src, const char *what)
 }
 
 /*
- * Convert a string to a POSIX make-safe form
+ * Convert a string to a POSIX make-safe form; returns a newly allocated
+ * string.
  */
 static char *quote_for_pmake(const char *str)
 {
@@ -803,7 +919,8 @@ static char *quote_for_pmake(const char *str)
 }
 
 /*
- * Convert a string to a Watcom make-safe form
+ * Convert a string to a Watcom make-safe form; returns a newly allocated
+ * string.
  */
 static char *quote_for_wmake(const char *str)
 {
@@ -1052,10 +1169,8 @@ static bool process_arg(char *p, char *q, int pass)
             break;
 
         case 'L':        /* listing options */
-            if (pass == 2) {
-                while (*param)
-                    list_options |= list_option_mask(*param++);
-            }
+            if (pass == 2)
+                list_update_options(param, true);
             break;
 
         case 'Z':       /* error messages file */
@@ -1066,7 +1181,10 @@ static bool process_arg(char *p, char *q, int pass)
         case 'F':       /* specify debug format */
             if (pass == 1) {
                 using_debug_info = true;
-                debug_format = param;
+                if (debug_format_owned && debug_format)
+                    nasm_free((void *)debug_format);
+                debug_format = nasm_strdup(param);
+                debug_format_owned = true;
             }
             break;
 
@@ -1083,8 +1201,13 @@ static bool process_arg(char *p, char *q, int pass)
         case 'g':
             if (pass == 1) {
                 using_debug_info = true;
-                if (p[2])
-                    debug_format = nasm_skip_spaces(p + 2);
+                if (p[2]) {
+                    const char *s = nasm_skip_spaces(p + 2);
+                    if (debug_format_owned && debug_format)
+                        nasm_free((void *)debug_format);
+                    debug_format = nasm_strdup(s);
+                    debug_format_owned = true;
+                }
             }
             break;
 
@@ -1156,20 +1279,20 @@ static bool process_arg(char *p, char *q, int pass)
                 case 'D':
                     operating_mode |= OP_DEPEND;
                     if (q && (q[0] != '-' || q[1] == '\0')) {
-                        depend_file = q;
+                        nasm_strdupto(&depend_file, q);
                         advance = true;
                     }
                     break;
                 case 'F':
-                    depend_file = q;
+                    nasm_strdupto(&depend_file, q);
                     advance = true;
                     break;
                 case 'T':
-                    depend_target = q;
+                    nasm_strdupto(&depend_target, q);
                     advance = true;
                     break;
                 case 'Q':
-                    depend_target = quote_for_make(q);
+                    nasm_strto(&depend_target, quote_for_make(q));
                     advance = true;
                     break;
                 case 'W':
@@ -1566,10 +1689,12 @@ void print_final_report(bool failure)
 
 static void assemble_file(const char *fname, struct strlist *depend_list)
 {
+    static int64_t stall_count = 0; /* Make sure we make forward progress... */
     char *line;
     insn output_ins;
     uint64_t prev_offset_changed;
-    int64_t stall_count = 0; /* Make sure we make forward progress... */
+
+    reset_limits_before_pass();
 
     switch (cmd_sb) {
     case 16:
@@ -1769,7 +1894,8 @@ static void help(FILE *out, const char *what)
     int i;
     int with;
 
-#define SEE(x) (with == HW_OPT ? " (see -h " x ")" : "")
+#define SEEx(x,y) (with == HW_OPT ? " (see -h " x ")" : (y))
+#define SEE(x)    SEEx(x,"")
 
     with = HW_ERR;
 
@@ -1932,7 +2058,9 @@ static void help(FILE *out, const char *what)
     }
     if (help_is(with, 'L')) {
         fputs(
+            "                -L flags for general usage:\n"
             "       -Lb         show builtin macro packages (standard and %use)\n"
+            "       -Lc         list the data contents of INCBIN files\n"
             "       -Ld         show byte and repeat counts in decimal, not hex\n"
             "       -Le         show the preprocessed output\n"
             "       -Lf         ignore .nolist (force output)\n"
@@ -1940,8 +2068,13 @@ static void help(FILE *out, const char *what)
             "       -Lm         show multi-line macro calls with expanded parameters\n"
             "       -Lp         output a list file every pass, in case of errors\n"
             "       -Ls         show all single-line macro definitions\n"
+            "       -Lt         list the full output from TIMES and ALIGN directives\n"
+            "       -L+         equivalent to -LbdefFmps\n"
+            "       -L++        equivalent to -L+ -Lct\n"
+            "                -L flags intended for debugging NASM:\n"
             "       -Lw         flush the output after every line (very slow!)\n"
-            "       -L+         enable all listing options except -Lw (very verbose!)\n"
+            "       -LX         list instruction pattern line numbers from insns.xda\n"
+            "       -L!         enable ALL listing options including debugging\n"
             , out);
     }
     if (help_optor(with, 'O')) {
@@ -2033,22 +2166,20 @@ static void help(FILE *out, const char *what)
             "    --reproducible attempt to produce run-to-run identical output\n"
             , out);
     }
-    if (help_optor(with, HW_LIMIT)) {
-        fprintf(out, "    --limit-X val  set execution limit X%s\n",
-                SEE("--limit"));
-    }
     if (help_is(with, HW_LIMIT)) {
-        fputs("      Defaults in brackets:\n", out);
-
-        for (i = 0; i <= LIMIT_MAX; i++) {
-            fprintf(out, "       %-20s %s [",
-                    limit_info[i].name, limit_info[i].help);
-            if (nasm_limit[i] < LIMIT_MAX_VAL) {
-                fprintf(out, "%"PRId64"]\n", nasm_limit[i]);
-            } else {
-                fputs("unlimited]\n", out);
-            }
+        fprintf(out, "    --limit-* val  set execution limit:\n");
+        for (i = 0; i < LIMIT_MAX; i++) {
+            fprintf(out,
+                    "       %-20s %s\n"
+                    "       %-20s [default %s",
+                    limit_info[i].name, limit_info[i].help,
+                    "", limit_str(limit_default(i)));
+            fprintf(out, ", max %s]\n",
+                    limit_str(limit_max(i)));
         }
+    } else if (help_optor(with, HW_LIMIT)) {
+        fprintf(out, "    --limit-* val  set execution limit%s\n",
+                SEE("--limit"));
     }
 #undef SEE
 }

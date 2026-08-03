@@ -521,17 +521,6 @@ static inline char *nasm_skip_identifier(const char *str)
 }
 
 /*
- * Data-type flags that get passed to listing-file routines.
- */
-enum {
-    LIST_READ,
-    LIST_MACRO,
-    LIST_INCLUDE,
-    LIST_INCBIN,
-    LIST_TIMES
-};
-
-/*
  * -----------------------------------------------------------
  * Format of the `insn' structure returned from `parser.c' and
  * passed into `assemble.c'
@@ -898,6 +887,8 @@ typedef struct insn { /* an instruction itself */
     const struct itemplate *itemp;          /* Instruction template */
     const struct operand *evex_brerop;      /* BR/ER/SAE operand position */
     struct operand  oprs[MAX_OPERANDS];     /* the operands, defined as above */
+
+    int itempindex; /* For debug: instruction template index in insnsa.c */
 } insn;
 
 /* Instruction flags type: IF_* flags are defined in insns.h */
@@ -968,11 +959,24 @@ enum nasm_limit {
     LIMIT_MMACROS,
     LIMIT_REP,
     LIMIT_EVAL,
-    LIMIT_LINES
+    LIMIT_LINES,
+    LIMIT_PARAMS,
+    LIMIT_MAX                   /* Must be at end */
 };
-#define LIMIT_MAX LIMIT_LINES
-extern int64_t nasm_limit[LIMIT_MAX+1];
-extern enum directive_result  nasm_set_limit(const char *, const char *);
+
+#define LIMIT_MAX_VAL	(INT64_MAX >> 1) /* Absolute maximum for any limit */
+
+extern int64_t nasm_limit[LIMIT_MAX];
+extern enum directive_result nasm_set_limit(const char *, const char *);
+
+enum get_limit_which {
+    GET_LIMIT_CURRENT,
+    GET_LIMIT_INIT,
+    GET_LIMIT_DEFAULT,
+    GET_LIMIT_MAX
+};
+extern int64_t nasm_get_limit(const char *, enum get_limit_which);
+extern const char *nasm_limit_name(enum nasm_limit);
 
 /*
  * The data structure defining an output format driver, and the

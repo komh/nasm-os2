@@ -888,7 +888,7 @@ sub format_insn($$$$) {
     $flagsindex = insns_flag_index(\%flags);
     die "$fname:$line: $opcode: error in flags $flags\n" unless (defined($flagsindex));
 
-    return ("{I_$opcode, $nops, {$operands}, $decorators, \@\@CODES-$codes\@\@, $flagsindex},", $nd);
+    return ("{I_$opcode, $nops, {$operands}, $decorators, \@\@CODES-$codes\@\@, $flagsindex, $line},", $nd);
 }
 
 #
@@ -959,8 +959,11 @@ sub show_bytecodes($) {
 # Added as a comment to help debugging.
 sub show_iflags($) {
     my($s) = @_;
-    return undef unless ($s =~ /([0-9]+)\},$/);
-    return get_iflags($1);
+    $s =~ s/^\{//;
+    $s =~ s/\},$//;
+    $s =~ s/\{[^\}]+\}/{}/g;	# Array fields may have internal commas...
+    my @f = split(/\,\s*/, $s);
+    return get_iflags($f[5]);
 }
 
 #
